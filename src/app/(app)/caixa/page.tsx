@@ -1,0 +1,185 @@
+import { Button, Card, PageHeader, TableWrap, Td, Th } from "@/components/ui";
+import { CaixaPos, CaixaExtras } from "@/components/caixa-pos";
+import { prisma } from "@/lib/prisma";
+import { money, dateTime } from "@/lib/format";
+import { openCash } from "@/lib/actions/cash";
+import { Field, Input } from "@/components/ui";
+import Link from "next/link";
+
+export default async function CaixaPage({
+  searchParams,
+}: {
+  searchParams: Promise<{ tab?: string }>;
+}) {
+  const { tab } = await searchParams;
+  const [open, history, products, settings, customers, pendingPayments] = await Promise.all([
+    prisma.cashRegister.findFirst({
+      where: { status: "ABERTO" },
+      include: {
+        sales: true,
+        movements: true,
+        openedBy: { select: { name: true } },
+      },
+    }),
+    prisma.cashRegister.findMany({
+      where: { status: "FECHADO" },
+      orderBy: { openedAt: "desc" },
+      take: 20,
+      include: { openedBy: { select: { name: true } }, sales: true },
+    }),
+    prisma.product.findMany({
+      where: { active: true },
+      select: { id: true, sku: true, barcode: true, name: true, salePrice: true, stock: true },
+      orderBy: { name: "asc" },
+    }),
+    prisma.settings.findUnique({ where: { id: "main" } }),
+    prisma.customer.findMany({
+      where: { active: true },
+      select: { id: true, name: true },
+      orderBy: { name: "asc" },
+    }),
+    prisma.payment.findMany({
+      where: { status: "PENDENTE" },
+      orderBy: [{ dueDate: "asc" }, { createdAt: "asc" }],
+      include: { customer: true, workOrder: true },
+      take: 20,
+    }),
+  ]);
+
+  const salesTotal = open?.sales.reduce((s, x) => s + x.total, 0) || 0;
+  const cashSales = open?.sales.filter((s) => s.paymentMethod === "DINHEIRO").reduce((s, x) => s + x.total, 0) || 0;
+  const sangria = open?.movements.filter((m) => m.type === "SANGRIA").reduce((s, x) => s + x.amount, 0) || 0;
+  const suprimento = open?.movements.filter((m) => m.type === "SUPRIMENTO").reduce((s, x) => s + x.amount, 0) || 0;
+  const recebimentos = open?.movements.filter((m) => m.type === "RECEBIMENTO_OS").reduce((s, x) => s + x.amount, 0) || 0;
+  const recebimentosDinheiro = open?.movements.filter((m) => m.type === "RECEBIMENTO_OS" && m.method === "DINHEIRO").reduce((s, x) => s + x.amount, 0) || 0;
+  const cashExpected = (open?.openingAmount || 0) + cashSales + suprimento + recebimentosDinheiro - sangria;
+
+  return (
+    <div>
+      <PageHeader
+        kicker="PDV"
+        title="Caixa"
+        subtitle="Recebimentos de OS (entrada/saldo), venda avulsa de material e fechamento do dia."
+        actions={
+          <div className="flex gap-2">
+            <Button href="/" variant="outline" size="sm">
+              Início
+            </Button>
+            <Button href="/caixa?tab=historico" variant={tab === "historico" ? "primary" : "outline"} size="sm">
+              Histórico
+            </Button>
+          </div>
+        }
+      />
+
+      {tab === "historico" ? (
+        <Card pad={false}>
+          <TableWrap>
+            <thead>
+              <tr>
+                <Th>Abertura</Th>
+                <Th>Operador</Th>
+                <Th>Vendas</Th>
+                <Th>Esperado</Th>
+                <Th>Contado</Th>
+                <Th>Diferença</Th>
+              </tr>
+            </thead>
+            <tbody>
+              {history.length === 0 && (
+                <tr>
+                  <Td className="text-muted">Nenhum fechamento ainda.</Td>
+                  <Td>—</Td>
+                  <Td>—</Td>
+                  <Td>—</Td>
+                  <Td>—</Td>
+                  <Td>—</Td>
+                </tr>
+              )}
+              {history.map((h) => (
+                <tr key={h.id}>
+                  <Td>{dateTime(h.openedAt)}</Td>
+                  <Td>{h.openedBy.name}</Td>
+                  <Td>{money(h.sales.reduce((s, x) => s + x.total, 0))}</Td>
+                  <Td>{money(h.expectedAmount || 0)}</Td>
+                  <Td>{money(h.countedAmount || 0)}</Td>
+                  <Td className={(h.difference || 0) < 0 ? "text-danger" : ""}>{money(h.difference || 0)}</Td>
+                </tr>
+              ))}
+            </tbody>
+          </TableWrap>
+        </Card>
+      ) : !open ? (
+        <div className="flex min-h-[calc(100dvh-16rem)] items-center justify-center">
+          <Card className="w-full max-w-[480px]">
+            <p className="mb-4 text-sm text-muted">Não há caixa aberto. Informe o fundo de troco para começar as vendas.</p>
+            <form action={openCash} className="space-y-3">
+              <Field label="Valor de abertura (dinheiro na gaveta)">
+                <Input name="openingAmount" type="number" step="0.01" defaultValue={0} required />
+              </Field>
+              <Field label="Observação">
+                <Input name="notes" placeholder="Turno da tarde…" />
+              </Field>
+              <Button type="submit">Abrir caixa</Button>
+            </form>
+          </Card>
+        </div>
+      ) : (
+        <div className="flex flex-col gap-3 lg:h-[calc(100dvh-13rem)]">
+          <div className="flex shrink-0 flex-wrap items-center gap-x-3 gap-y-1 text-xs text-muted">
+            <span>
+              Aberto {open.openedBy.name} · fundo {money(open.openingAmount)}
+            </span>
+            <span>
+              Vendas <strong className="text-ink">{money(salesTotal)}</strong>
+            </span>
+            <span>
+              Dinheiro <strong className="text-ink">{money(cashSales)}</strong>
+            </span>
+            <span>
+              Recebimentos OS <strong className="text-ink">{money(recebimentos)}</strong>
+            </span>
+            <span>
+              Suprimento <strong className="text-ink">{money(suprimento)}</strong>
+            </span>
+            <span>
+              Sangria <strong className="text-ink">{money(sangria)}</strong>
+            </span>
+            <span>
+              Esperado na gaveta <strong className="text-brass">{money(cashExpected)}</strong>
+            </span>
+            <Link href="/caixa?tab=historico" className="text-brass underline">
+              ver histórico
+            </Link>
+          </div>
+          <div className="min-h-0 lg:flex-1">
+            <CaixaPos
+              products={products}
+              customers={customers}
+              pixKey={settings?.pixKey || ""}
+            />
+          </div>
+          <div className="shrink-0">
+            <CaixaExtras cashExpected={cashExpected} />
+          </div>
+          {pendingPayments.length > 0 && (
+            <Card className="shrink-0">
+              <p className="mb-2 text-[11px] font-bold uppercase tracking-[0.14em] text-muted">
+                Saldo/parcelas a receber — {money(pendingPayments.reduce((s, p) => s + p.amount, 0))}
+              </p>
+              <ul className="space-y-1 text-sm">
+                {pendingPayments.map((p) => (
+                  <li key={p.id} className="flex flex-wrap justify-between gap-2">
+                    <span>{p.customer?.name || "—"}{p.workOrder ? <> · <Link href={`/os/${p.workOrder.id}`} className="text-brass hover:underline">{p.workOrder.number}</Link></> : ""}</span>
+                    <strong>{money(p.amount)}</strong>
+                  </li>
+                ))}
+              </ul>
+              <p className="mt-2 text-xs text-muted">Dar baixa em Financeiro ou na OS — o recebimento entra neste caixa.</p>
+            </Card>
+          )}
+        </div>
+      )}
+    </div>
+  );
+}

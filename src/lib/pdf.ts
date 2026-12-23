@@ -1,0 +1,1184 @@
+import { PDFDocument, rgb, StandardFonts, type PDFImage, type PDFPage } from "pdf-lib";
+import { prisma } from "@/lib/prisma";
+import { money, documentBr, phone, dateTime, dateOnly } from "@/lib/format";
+import { OS_STATUS, SERVICE_TYPES, PAYMENT_METHODS, type OsStatus } from "@/lib/constants";
+
+const ink = rgb(0.05, 0.07, 0.13);
+const muted = rgb(0.42, 0.39, 0.34);
+const brass = rgb(0.85, 0.45, 0.05);
+const line = rgb(0.82, 0.78, 0.7);
+const paper = rgb(0.97, 0.95, 0.91);
+
+type Settings = Awaited<ReturnType<typeof loadSettings>>;
+
+/** Logo da LOJA (data URL guardada nas Configurações); null sem logo. */
+async function loadShopLogo(doc: PDFDocument, s: Settings): Promise<PDFImage | null> {
+  const m = /^data:image\/(png|jpeg);base64,(.+)$/.exec(s.shopLogo || "");
+  if (!m) return null;
+  try {
+    const bytes = Buffer.from(m[2], "base64");
+    return m[1] === "png" ? await doc.embedPng(bytes) : await doc.embedJpg(bytes);
+  } catch {
+    return null;
+  }
+}
+
+async function loadSettings() {
+  return (
+    (await prisma.settings.findUnique({ where: { id: "main" } })) ?? {
+      companyName: "Serralheria Machado",
+      tradeName: "Serralheria Machado",
+      document: "",
+      ie: "",
+      im: "",
+      phone: "",
+      email: "",
+      website: "",
+      zip: "",
+      street: "",
+      number: "",
+      complement: "",
+      neighborhood: "",
+      city: "",
+      state: "",
+      pixKey: "",
+      shopLogo: "",
+      osTerms: "",
+    }
+  );
+}
+
+/** Valor limpo para impressão: placeholders herdados contam como vazio. */
+function clean(value: string | null | undefined) {
+  const v = (value || "").trim();
+  if (!v || v === "—" || v === "Delivery e atendimento no local") return "";
+
+  return v;
+}
+
+function realName(v: string | null | undefined) {
+  return clean(v);
+}
+
+/** Nome fantasia em destaque; sem ele, razão social; sem nada, genérico. */
+function shopDisplayName(s: Settings) {
+  return realName(s.tradeName) || realName(s.companyName) || "Serralheria Machado";
+}
+
+function tradeUpper(s: Settings) {
+  return latin1(shopDisplayName(s)).toUpperCase();
+}
+
+/** Linhas de dados da loja sob o nome fantasia (só o que estiver cadastrado). */
+function shopSubLines(s: Settings) {
+  const company = realName(s.companyName);
+  return [
+    company && company !== realName(s.tradeName) ? company : "",
+    companyLine(s),
+    addr(s),
+  ].filter(Boolean);
+}
+
+/** Crédito discreto no rodapé dos impressos. */
+function drawCredit(page: PDFPage, width: number, font: Awaited<ReturnType<PDFDocument["embedFont"]>>) {
+  const text = "Serralheria Machado";
+  const size = 7;
+  page.drawText(text, {
+    x: (width - font.widthOfTextAtSize(text, size)) / 2,
+    y: 24,
+    size,
+    font,
+    color: muted,
+  });
+}
+
+/**
+ * Cabeçalho A4 dos documentos: logo da loja (se houver) + nome fantasia em
+ * destaque + dados cadastrados à esquerda; título/número/data à direita.
+ * Retorna o y onde o corpo começa.
+ */
+async function drawA4Header(
+  doc: PDFDocument,
+  page: PDFPage,
+  s: Settings,
+  title: string,
+  number: string,
+  sub: string
+) {
+  const font = await doc.embedFont(StandardFonts.Helvetica);
+  const bold = await doc.embedFont(StandardFonts.HelveticaBold);
+  const { width, height } = page.getSize();
+  const subLines = shopSubLines(s);
+  const headerH = Math.max(92, 66 + subLines.length * 12);
+  page.drawRectangle({ x: 0, y: height - headerH, width, height: headerH, color: rgb(0.05, 0.07, 0.13) });
+  page.drawRectangle({ x: 0, y: height - headerH - 4, width, height: 4, color: brass });
+  let textX = 36;
+  const logo = await loadShopLogo(doc, s);
+  if (logo) {
+    const box = 56;
+    const scale = Math.min(box / logo.width, box / logo.height);
+    const w = logo.width * scale;
+    const h = logo.height * scale;
+    page.drawImage(logo, { x: 36, y: height - 18 - box + (box - h) / 2, width: w, height: h });
+    textX = 36 + box + 12;
+  }
+  page.drawText(tradeUpper(s).slice(0, 42), {
+    x: textX, y: height - 40, size: 16, font: bold, color: brass,
+  });
+  subLines.forEach((lineText, i) => {
+    page.drawText(latin1(lineText).slice(0, 78), {
+      x: textX, y: height - 56 - i * 12, size: 8, font, color: rgb(0.75, 0.73, 0.68),
+    });
+  });
+  page.drawText(title, { x: width - 210, y: height - 40, size: 11, font: bold, color: rgb(1, 1, 1) });
+  page.drawText(number, { x: width - 210, y: height - 58, size: 14, font: bold, color: brass });
+  page.drawText(sub, { x: width - 210, y: height - 72, size: 8, font, color: rgb(0.75, 0.73, 0.68) });
+  return height - headerH - 26;
+}
+
+/** Linha CNPJ/IE/telefone/email só com as partes preenchidas ("" se nenhuma). */
+function companyLine(s: Settings) {
+  return [
+    clean(s.document) ? `CNPJ ${s.document}` : "",
+    clean(s.ie) ? `IE ${s.ie}` : "",
+    clean(s.phone) ? phone(s.phone) : "",
+    clean(s.email),
+  ]
+    .filter(Boolean)
+    .join("  ·  ");
+}
+
+/** Endereço só com as partes preenchidas ("" se nenhuma). */
+function addr(s: Settings) {
+  const street = [clean(s.street), clean(s.number)].filter(Boolean).join(", ");
+  const cityState = clean(s.city)
+    ? [clean(s.city), clean(s.state)].filter(Boolean).join("/")
+    : "";
+  return [
+    street,
+    clean(s.complement),
+    clean(s.neighborhood),
+    cityState,
+    clean(s.zip) ? `CEP ${s.zip}` : "",
+  ]
+    .filter(Boolean)
+    .join(" · ");
+}
+
+export type PrintFormat = "a4" | "80" | "58" | "54";
+export function parsePrintFormat(v: string | null): PrintFormat {
+  return v === "80" || v === "58" || v === "54" ? v : "a4";
+}
+
+export async function buildOsPdf(id: string, format: PrintFormat = "a4") {
+  if (format !== "a4") return buildOsReceipt(id, Number(format));
+  const os = await prisma.workOrder.findUnique({
+    where: { id },
+    include: {
+      customer: true,
+      technician: true,
+      items: true,
+      payments: true,
+    },
+  });
+  if (!os) throw new Error("OS não encontrada");
+  const s = await loadSettings();
+  const doc = await PDFDocument.create();
+  const page = doc.addPage([595.28, 841.89]);
+  const font = await doc.embedFont(StandardFonts.Helvetica);
+  const bold = await doc.embedFont(StandardFonts.HelveticaBold);
+  const { width, height } = page.getSize();
+  let y = await drawA4Header(doc, page, s, "ORDEM DE SERVICO", os.number, dateTime(os.createdAt));
+  const write = (text: string, x: number, size = 9, b = false, c = ink) => {
+    page.drawText(latin1(text).slice(0, 110), { x, y, size, font: b ? bold : font, color: c });
+  };
+
+  write("CLIENTE", 36, 8, true, brass);
+  y -= 14;
+  write(os.customer.name, 36, 11, true);
+  const custLine = [
+    os.customer.document ? `Doc. ${documentBr(os.customer.document)}` : "",
+    os.customer.phone ? phone(os.customer.phone) : "",
+    os.customer.email || "",
+  ]
+    .filter(Boolean)
+    .join("  ·  ");
+  if (custLine) {
+    y -= 13;
+    write(custLine, 36, 8, false, muted);
+  }
+  y -= 12;
+  const caddr = [os.customer.street, os.customer.number, os.customer.neighborhood, os.customer.city, os.customer.state]
+    .filter(Boolean)
+    .join(" · ");
+  if (caddr) {
+    write(caddr, 36, 8, false, muted);
+    y -= 12;
+  }
+
+  y -= 8;
+  write("SERVICO", 36, 8, true, brass);
+  y -= 14;
+  write(`${SERVICE_TYPES[os.serviceType as keyof typeof SERVICE_TYPES] || os.serviceType}${os.measurements ? "  ·  " + os.measurements : ""}`, 36, 10, true);
+  if (os.material) { y -= 13; write(`Material: ${os.material}`, 36, 8, false, muted); }
+  if (os.installAddress) { y -= 12; write(`Local de instalacao: ${os.installAddress}`, 36, 8, false, muted); }
+  if (os.accessoriesIn) { y -= 12; write(`Combinados do local: ${os.accessoriesIn}`, 36, 8, false, muted); }
+  y -= 18;
+  write("DESCRICAO DO SERVICO", 36, 8, true, brass);
+  y -= 14;
+  wrap(os.reportedIssue, 36, 9);
+
+  if (os.diagnosis) {
+    y -= 8;
+    write("MEDICAO / PRODUCAO", 36, 8, true, brass);
+    y -= 14;
+    wrap(os.diagnosis, 36, 9);
+  }
+  if (os.solution) {
+    y -= 8;
+    write("SERVICO EXECUTADO / INSTALACAO", 36, 8, true, brass);
+    y -= 14;
+    wrap(os.solution, 36, 9);
+  }
+
+  y -= 10;
+  write("ITENS", 36, 8, true, brass);
+  y -= 8;
+  page.drawRectangle({ x: 36, y: y - 16, width: width - 72, height: 18, color: rgb(0.05, 0.07, 0.13) });
+  page.drawText("Tipo", { x: 42, y: y - 11, size: 8, font: bold, color: rgb(1, 1, 1) });
+  page.drawText("Descricao", { x: 90, y: y - 11, size: 8, font: bold, color: rgb(1, 1, 1) });
+  page.drawText("Qtd", { x: 360, y: y - 11, size: 8, font: bold, color: rgb(1, 1, 1) });
+  page.drawText("Unit.", { x: 400, y: y - 11, size: 8, font: bold, color: rgb(1, 1, 1) });
+  page.drawText("Total", { x: 490, y: y - 11, size: 8, font: bold, color: rgb(1, 1, 1) });
+  y -= 28;
+  for (const item of os.items) {
+    page.drawText(item.type === "MATERIAL" ? "Mat." : item.type === "SERVICO" ? "M.O." : "Item", { x: 42, y, size: 8, font, color: ink });
+    page.drawText(item.description.slice(0, 48), { x: 90, y, size: 8, font, color: ink });
+    page.drawText(String(item.qty), { x: 360, y, size: 8, font, color: ink });
+    page.drawText(money(item.unitPrice), { x: 400, y, size: 8, font, color: ink });
+    page.drawText(money(item.qty * item.unitPrice), { x: 490, y, size: 8, font, color: ink });
+    y -= 14;
+  }
+
+  y -= 10;
+  const st = OS_STATUS[os.status as OsStatus]?.label || os.status;
+  write(`Status: ${st}   ·   Responsavel: ${os.technician?.name || "a definir"}   ·   Garantia: ${os.warrantyDays} dias`, 36, 8, false, muted);
+  y -= 22;
+  page.drawText(`Mao de obra  ${money(os.laborTotal)}`, { x: 360, y, size: 9, font, color: ink });
+  y -= 13;
+  page.drawText(`Material  ${money(os.partsTotal)}`, { x: 360, y, size: 9, font, color: ink });
+  y -= 13;
+  page.drawText(`Desconto  ${money(os.discount)}`, { x: 360, y, size: 9, font, color: ink });
+  y -= 16;
+  page.drawText(`TOTAL  ${money(os.total)}`, { x: 360, y, size: 12, font: bold, color: ink });
+  y -= 13;
+  const paid = os.payments.filter((p) => p.status === "PAGO").reduce((a, p) => a + p.amount, 0);
+  page.drawText(`Pago ${money(paid)}  ·  Saldo ${money(os.total - paid)}`, { x: 360, y, size: 8, font, color: muted });
+  y -= 12;
+  page.drawText(`Entrada (${os.downPaymentPercent}%): ${money((os.total * os.downPaymentPercent) / 100)}`, { x: 360, y, size: 8, font, color: muted });
+
+  y -= 36;
+  page.drawLine({ start: { x: 36, y }, end: { x: width - 36, y }, thickness: 0.6, color: line });
+  y -= 16;
+  write("TERMOS", 36, 8, true, brass);
+  y -= 12;
+  wrap(s.osTerms || "", 36, 7, muted, true);
+
+  y -= 28;
+  page.drawLine({ start: { x: 50, y }, end: { x: 250, y }, thickness: 0.7, color: ink });
+  page.drawLine({ start: { x: 345, y }, end: { x: 545, y }, thickness: 0.7, color: ink });
+  y -= 12;
+  page.drawText("Assinatura do cliente", { x: 80, y, size: 8, font, color: muted });
+  page.drawText("Assinatura da serralheria", { x: 385, y, size: 8, font, color: muted });
+
+  if (clean(s.pixKey)) {
+    y -= 22;
+    page.drawText(`PIX: ${s.pixKey}   ·   Via da serralheria / cliente`, { x: 36, y, size: 8, font, color: muted });
+  }
+
+  function wrap(text: string, x: number, size: number, c = ink, b = false) {
+    const max = 90;
+    const words = text.split(/\s+/);
+    let lineStr = "";
+    for (const w of words) {
+      const next = lineStr ? `${lineStr} ${w}` : w;
+      if (next.length > max) {
+        page.drawText(latin1(lineStr), { x, y, size, font: b ? bold : font, color: c });
+        y -= size + 4;
+        lineStr = w;
+      } else lineStr = next;
+    }
+    if (lineStr) {
+      page.drawText(latin1(lineStr).slice(0, 110), { x, y, size, font: b ? bold : font, color: c });
+      y -= size + 4;
+    }
+  }
+
+  void paper;
+  drawCredit(page, width, font);
+  return doc.save();
+}
+
+export async function buildInvoicePdf(id: string, format: PrintFormat = "a4") {
+  if (format !== "a4") return buildInvoiceReceipt(id, Number(format));
+  const inv = await prisma.invoice.findUnique({
+    where: { id },
+    include: { customer: true, items: true, workOrder: true, payments: true },
+  });
+  if (!inv) throw new Error("Nota nao encontrada");
+  const s = await loadSettings();
+  const doc = await PDFDocument.create();
+  const page = doc.addPage([595.28, 841.89]);
+  const font = await doc.embedFont(StandardFonts.Helvetica);
+  const bold = await doc.embedFont(StandardFonts.HelveticaBold);
+  const { width, height } = page.getSize();
+
+  const title =
+    inv.type === "RECIBO" ? "RECIBO" : inv.type === "VENDA" ? "NOTA DE VENDA" : "NOTA DE SERVICO";
+  let y = await drawA4Header(
+    doc, page, s, title, inv.number,
+    inv.issuedAt ? dateOnly(inv.issuedAt) : dateOnly(inv.createdAt)
+  );
+
+  page.drawText("TOMADOR / DESTINATARIO", { x: 36, y, size: 8, font: bold, color: brass });
+  y -= 14;
+  page.drawText(inv.customer.name, { x: 36, y, size: 11, font: bold, color: ink });
+  y -= 13;
+  page.drawText(
+    `Doc. ${documentBr(inv.customer.document)}  ·  ${phone(inv.customer.phone)}  ·  ${inv.customer.email || ""}`,
+    { x: 36, y, size: 8, font, color: muted }
+  );
+  y -= 12;
+  if (inv.workOrder) {
+    page.drawText(`Referente a ${inv.workOrder.number}`, { x: 36, y, size: 8, font, color: muted });
+    y -= 12;
+  }
+
+  y -= 10;
+  page.drawRectangle({ x: 36, y: y - 16, width: width - 72, height: 18, color: rgb(0.05, 0.07, 0.13) });
+  page.drawText("Descricao", { x: 42, y: y - 11, size: 8, font: bold, color: rgb(1, 1, 1) });
+  page.drawText("Qtd", { x: 360, y: y - 11, size: 8, font: bold, color: rgb(1, 1, 1) });
+  page.drawText("Unitario", { x: 410, y: y - 11, size: 8, font: bold, color: rgb(1, 1, 1) });
+  page.drawText("Total", { x: 500, y: y - 11, size: 8, font: bold, color: rgb(1, 1, 1) });
+  y -= 30;
+  for (const item of inv.items) {
+    page.drawText(item.description.slice(0, 55), { x: 42, y, size: 9, font, color: ink });
+    page.drawText(String(item.qty), { x: 360, y, size: 9, font, color: ink });
+    page.drawText(money(item.unitPrice), { x: 410, y, size: 9, font, color: ink });
+    page.drawText(money(item.qty * item.unitPrice), { x: 500, y, size: 9, font, color: ink });
+    y -= 16;
+  }
+
+  y -= 16;
+  page.drawText(`Subtotal  ${money(inv.subtotal)}`, { x: 380, y, size: 9, font, color: ink });
+  y -= 13;
+  page.drawText(`Desconto  ${money(inv.discount)}`, { x: 380, y, size: 9, font, color: ink });
+  y -= 13;
+  page.drawText(`Impostos  ${money(inv.tax)}`, { x: 380, y, size: 9, font, color: ink });
+  y -= 18;
+  page.drawText(`TOTAL  ${money(inv.total)}`, { x: 380, y, size: 13, font: bold, color: ink });
+  y -= 16;
+  const paid = inv.payments.filter((p) => p.status === "PAGO").reduce((a, p) => a + p.amount, 0);
+  page.drawText(`Pago ${money(paid)}  ·  Status ${inv.status}`, { x: 380, y, size: 8, font, color: muted });
+
+  y -= 40;
+  page.drawLine({ start: { x: 36, y }, end: { x: width - 36, y }, thickness: 0.6, color: line });
+  y -= 16;
+  page.drawText("Observacoes", { x: 36, y, size: 8, font: bold, color: brass });
+  y -= 12;
+  page.drawText(latin1(inv.notes || "Documento auxiliar de controle interno.").slice(0, 110), {
+    x: 36,
+    y,
+    size: 8,
+    font: bold,
+    color: muted,
+  });
+  if (clean(s.pixKey)) {
+    y -= 28;
+    page.drawText(`Chave PIX: ${s.pixKey}`, { x: 36, y, size: 9, font: bold, color: ink });
+  }
+  y -= 40;
+  page.drawLine({ start: { x: 180, y }, end: { x: 415, y }, thickness: 0.7, color: ink });
+  y -= 12;
+  page.drawText("Assinatura / carimbo", { x: 245, y, size: 8, font, color: muted });
+  drawCredit(page, width, font);
+  return doc.save();
+}
+
+export async function buildQuotePdf(id: string, format: PrintFormat = "a4") {
+  if (format !== "a4") return buildQuoteReceipt(id, Number(format));
+  const q = await prisma.quote.findUnique({
+    where: { id },
+    include: { customer: true, items: true },
+  });
+  if (!q) throw new Error("Orcamento nao encontrado");
+  const s = await loadSettings();
+  const doc = await PDFDocument.create();
+  const page = doc.addPage([595.28, 841.89]);
+  const font = await doc.embedFont(StandardFonts.Helvetica);
+  const bold = await doc.embedFont(StandardFonts.HelveticaBold);
+  const { width, height } = page.getSize();
+
+  let y = await drawA4Header(doc, page, s, "ORCAMENTO", q.number, `Valido ate ${dateOnly(q.validUntil)}`);
+  page.drawText("CLIENTE", { x: 36, y, size: 8, font: bold, color: brass });
+  y -= 14;
+  page.drawText(q.customer.name, { x: 36, y, size: 11, font: bold, color: ink });
+  y -= 13;
+  page.drawText(`${documentBr(q.customer.document)}  ·  ${phone(q.customer.phone)}`, { x: 36, y, size: 8, font, color: muted });
+  {
+    const svc = SERVICE_TYPES[q.serviceType as keyof typeof SERVICE_TYPES] || q.serviceType;
+    const linesQ = [`Servico: ${svc}`, q.measurements ? `Medidas: ${q.measurements}` : "", q.material ? `Material: ${q.material}` : "", q.installAddress ? `Local: ${q.installAddress}` : ""].filter(Boolean);
+    for (const l of linesQ) { y -= 12; page.drawText(latin1(l).slice(0, 100), { x: 36, y, size: 8, font, color: muted }); }
+  }
+  y -= 22;
+  page.drawRectangle({ x: 36, y: y - 16, width: width - 72, height: 18, color: rgb(0.05, 0.07, 0.13) });
+  page.drawText("Item", { x: 42, y: y - 11, size: 8, font: bold, color: rgb(1, 1, 1) });
+  page.drawText("Qtd", { x: 360, y: y - 11, size: 8, font: bold, color: rgb(1, 1, 1) });
+  page.drawText("Unidade", { x: 410, y: y - 11, size: 8, font: bold, color: rgb(1, 1, 1) });
+  y -= 30;
+  for (const item of q.items) {
+    page.drawText(latin1(item.description).slice(0, 55), { x: 42, y, size: 9, font, color: ink });
+    page.drawText(String(item.qty), { x: 360, y, size: 9, font, color: ink });
+    page.drawText(item.unit || "un", { x: 410, y, size: 9, font, color: ink });
+    y -= 16;
+  }
+  y -= 18;
+  page.drawText(`Material  ${money(q.materialCost)}`, { x: 380, y, size: 9, font, color: ink });
+  y -= 13;
+  page.drawText(`Mao de obra  ${money(q.laborCost)}`, { x: 380, y, size: 9, font, color: ink });
+  y -= 13;
+  page.drawText(`Desconto  ${money(q.discount)}`, { x: 380, y, size: 9, font, color: ink });
+  y -= 16;
+  page.drawText(`TOTAL  ${money(q.total)}`, { x: 380, y, size: 13, font: bold, color: ink });
+  y -= 15;
+  page.drawText(`Entrada (${q.downPaymentPercent}%): ${money((q.total * q.downPaymentPercent) / 100)}  ·  Restante: ${money(q.total - (q.total * q.downPaymentPercent) / 100)}`, { x: 300, y, size: 8, font, color: muted });
+  y -= 20;
+  if (q.notes) {
+    page.drawText("Observacoes", { x: 36, y, size: 8, font: bold, color: brass });
+    y -= 12;
+    page.drawText(latin1(q.notes).slice(0, 110), { x: 36, y, size: 8, font: bold, color: muted });
+    y -= 20;
+  }
+  if (clean(s.pixKey)) {
+    page.drawText(`PIX: ${s.pixKey}`, { x: 36, y, size: 9, font: bold, color: ink });
+    y -= 40;
+  } else {
+    y -= 16;
+  }
+  page.drawLine({ start: { x: 50, y }, end: { x: 250, y }, thickness: 0.7, color: ink });
+  page.drawLine({ start: { x: 345, y }, end: { x: 545, y }, thickness: 0.7, color: ink });
+  y -= 12;
+  page.drawText("De acordo do cliente", { x: 85, y, size: 8, font, color: muted });
+  page.drawText(latin1(shopDisplayName(s)), { x: 400, y, size: 8, font, color: muted });
+  drawCredit(page, width, font);
+  return doc.save();
+}
+
+/** Remove caracteres fora do Latin-1 (fonte padrão do pdf-lib). */
+function latin1(text: string) {
+  return (text || "").replace(/[^\u0020-\u00FF]/g, "-");
+}
+
+/** PDF de inventário do estoque (paisagem, paginado, com totais). */
+export async function buildInventoryPdf() {
+  const [products, s] = await Promise.all([
+    prisma.product.findMany({ orderBy: [{ category: "asc" }, { name: "asc" }] }),
+    loadSettings(),
+  ]);
+  const doc = await PDFDocument.create();
+  const font = await doc.embedFont(StandardFonts.Helvetica);
+  const bold = await doc.embedFont(StandardFonts.HelveticaBold);
+  const W = 841.89;
+  const H = 595.28;
+  const margin = 36;
+  // x de cada coluna: SKU, Produto, Categoria, Código de barras, Estoque, Custo, Venda, Total em custo
+  const cols = [margin, 125, 390, 480, 595, 655, 725, 800];
+  const headers = ["SKU", "Produto", "Categoria", "Cód. barras", "Estoque", "Custo", "Venda", "Total custo"];
+  const categories: Record<string, string> = {
+    BARRA: "Barra/perfil", CHAPA: "Chapa", TUBO: "Tubo", CONSUMIVEL: "Consumível",
+    TINTA: "Tinta/fundo", FERRAGEM: "Ferragem", OUTRO: "Outro",
+  };
+
+  const logo = await loadShopLogo(doc, s);
+  let page = doc.addPage([W, H]);
+  let pageNo = 1;
+  const header = () => {
+    page.drawRectangle({ x: 0, y: H - 64, width: W, height: 64, color: rgb(0.05, 0.07, 0.13) });
+    page.drawRectangle({ x: 0, y: H - 68, width: W, height: 4, color: brass });
+    let logoX = margin;
+    if (logo) {
+      const box = 40;
+      const scale = Math.min(box / logo.width, box / logo.height);
+      page.drawImage(logo, { x: margin, y: H - 12 - box + (box - logo.height * scale) / 2, width: logo.width * scale, height: logo.height * scale });
+      logoX = margin + box + 10;
+    }
+    page.drawText(latin1(tradeUpper(s)), { x: logoX, y: H - 40, size: 15, font: bold, color: brass });
+    page.drawText("ESTOQUE DE MATERIAL", { x: W - 300, y: H - 34, size: 12, font: bold, color: rgb(1, 1, 1) });
+    page.drawText(`Gerado em ${dateTime(new Date())}  ·  página ${pageNo}`, {
+      x: W - 300,
+      y: H - 50,
+      size: 8,
+      font,
+      color: rgb(0.75, 0.73, 0.68),
+    });
+    let y = H - 92;
+    page.drawRectangle({ x: margin - 6, y: y - 4, width: W - margin * 2 + 12, height: 18, color: ink });
+    headers.forEach((h, i) => {
+      const right = i >= 4;
+      const w = bold.widthOfTextAtSize(latin1(h), 8);
+      page.drawText(latin1(h), {
+        x: right ? cols[i] - w : cols[i],
+        y,
+        size: 8,
+        font: bold,
+        color: rgb(1, 1, 1),
+      });
+    });
+    return y - 20;
+  };
+
+  let y = header();
+  let totalCost = 0;
+  let totalSale = 0;
+  let totalQty = 0;
+  const right = (text: string, x: number, size = 8, b = false, c = ink) => {
+    const f = b ? bold : font;
+    page.drawText(latin1(text), { x: x - f.widthOfTextAtSize(latin1(text), size), y, size, font: f, color: c });
+  };
+
+  for (const p of products) {
+    if (y < margin + 30) {
+      pageNo += 1;
+      page = doc.addPage([W, H]);
+      y = header();
+    }
+    const low = p.stock <= p.minStock;
+    const rowColor = low ? rgb(0.75, 0.15, 0.15) : ink;
+    page.drawText(latin1(p.sku).slice(0, 16), { x: cols[0], y, size: 8, font, color: muted });
+    page.drawText(latin1(p.name).slice(0, 52), { x: cols[1], y, size: 8.5, font, color: ink });
+    page.drawText(latin1(categories[p.category] || p.category), { x: cols[2], y, size: 8, font, color: muted });
+    page.drawText(latin1(p.barcode || "—"), { x: cols[3], y, size: 8, font, color: muted });
+    right(String(p.stock), cols[4], 8.5, low, rowColor);
+    right(money(p.costPrice), cols[5]);
+    right(money(p.salePrice), cols[6]);
+    right(money(p.stock * p.costPrice), cols[7]);
+    page.drawLine({
+      start: { x: margin - 6, y: y - 5 },
+      end: { x: W - margin + 6, y: y - 5 },
+      thickness: 0.4,
+      color: line,
+    });
+    totalCost += p.stock * p.costPrice;
+    totalSale += p.stock * p.salePrice;
+    totalQty += p.stock;
+    y -= 16;
+  }
+
+  if (y < margin + 46) {
+    pageNo += 1;
+    page = doc.addPage([W, H]);
+    y = header();
+  }
+  y -= 8;
+  page.drawLine({ start: { x: margin - 6, y: y + 12 }, end: { x: W - margin + 6, y: y + 12 }, thickness: 0.8, color: ink });
+  page.drawText(
+    latin1(`${products.length} produtos  ·  ${totalQty} unidades em estoque`),
+    { x: margin, y, size: 9, font: bold, color: ink }
+  );
+  right(`Potencial de venda ${money(totalSale)}`, cols[6], 9, true);
+  right(money(totalCost), cols[7], 10, true);
+
+  return doc.save();
+}
+
+// ---------------------------------------------------------------------------
+// Cupom térmico 80mm / 58mm (pedido do Robert, 2026-12-20): impressoras de
+// cupom fiscal. Página com largura exata do papel e altura pelo conteúdo,
+// fonte legível, sem desperdício. Mesmo caminho serve OS, orçamento e nota.
+// ---------------------------------------------------------------------------
+
+type ReceiptLine =
+  | { kind: "text"; text: string; size?: number; bold?: boolean; align?: "left" | "center" | "right" }
+  | { kind: "pair"; left: string; right: string; size?: number; bold?: boolean }
+  | { kind: "image"; dataUrl: string }
+  | { kind: "sep" }
+  | { kind: "space"; h?: number };
+
+const MM = 72 / 25.4;
+
+async function renderReceipt(widthMm: number, lines: ReceiptLine[]) {
+  const doc = await PDFDocument.create();
+  const font = await doc.embedFont(StandardFonts.Helvetica);
+  const bold = await doc.embedFont(StandardFonts.HelveticaBold);
+  const W = widthMm * MM;
+  const margin = (widthMm >= 80 ? 4 : 3) * MM;
+  const usable = W - margin * 2;
+  const base = widthMm >= 80 ? 9 : 8;
+
+  // Quebra cada linha na largura útil usando a métrica real da fonte.
+  type Drawn =
+    | { kind: "text"; text: string; size: number; bold: boolean; align: string; h: number }
+    | { kind: "pair"; left: string; right: string; size: number; bold: boolean; h: number }
+    | { kind: "image"; img: PDFImage; w: number; h: number }
+    | { kind: "sep"; h: number }
+    | { kind: "space"; h: number };
+  const drawn: Drawn[] = [];
+  const wrapText = (text: string, size: number, b: boolean) => {
+    const f = b ? bold : font;
+    const out: string[] = [];
+    for (const paragraph of latin1(text).split("\n")) {
+      let cur = "";
+      for (const word of paragraph.split(/\s+/).filter(Boolean)) {
+        const next = cur ? `${cur} ${word}` : word;
+        if (f.widthOfTextAtSize(next, size) > usable && cur) {
+          out.push(cur);
+          cur = word;
+        } else cur = next;
+      }
+      if (cur) out.push(cur);
+    }
+    return out.length ? out : [""];
+  };
+
+  for (const line of lines) {
+    if (line.kind === "image") {
+      const m = /^data:image\/(png|jpeg);base64,(.+)$/.exec(line.dataUrl);
+      if (m) {
+        try {
+          const bytes = Buffer.from(m[2], "base64");
+          const img = m[1] === "png" ? await doc.embedPng(bytes) : await doc.embedJpg(bytes);
+          const maxW = Math.min(usable * 0.6, 36 * MM);
+          const maxH = 24 * MM;
+          const scale = Math.min(maxW / img.width, maxH / img.height);
+          drawn.push({ kind: "image", img, w: img.width * scale, h: img.height * scale + 6 });
+        } catch { /* logo inválida: cupom sai só com texto */ }
+      }
+    }
+    else if (line.kind === "sep") drawn.push({ kind: "sep", h: base + 4 });
+    else if (line.kind === "space") drawn.push({ kind: "space", h: line.h ?? 6 });
+    else if (line.kind === "pair") {
+      const size = line.size ?? base;
+      const b = !!line.bold;
+      const rightW = (b ? bold : font).widthOfTextAtSize(latin1(line.right), size);
+      const leftMax = usable - rightW - 6;
+      // Esquerda quebra em várias linhas; o valor fica na última.
+      const f = b ? bold : font;
+      const words = latin1(line.left).split(/\s+/).filter(Boolean);
+      const parts: string[] = [];
+      let cur = "";
+      for (const w of words) {
+        const next = cur ? `${cur} ${w}` : w;
+        if (f.widthOfTextAtSize(next, size) > leftMax && cur) {
+          parts.push(cur);
+          cur = w;
+        } else cur = next;
+      }
+      if (cur) parts.push(cur);
+      parts.forEach((part, i) =>
+        drawn.push({
+          kind: "pair",
+          left: part,
+          right: i === parts.length - 1 ? line.right : "",
+          size,
+          bold: b,
+          h: size + 3.5,
+        })
+      );
+    } else {
+      const size = line.size ?? base;
+      for (const part of wrapText(line.text, size, !!line.bold)) {
+        drawn.push({
+          kind: "text",
+          text: part,
+          size,
+          bold: !!line.bold,
+          align: line.align || "left",
+          h: size + 3.5,
+        });
+      }
+    }
+  }
+
+  const height = drawn.reduce((a, d) => a + d.h, 0) + margin * 2 + 10;
+  const page = doc.addPage([W, height]);
+  let y = height - margin;
+  for (const d of drawn) {
+    y -= d.h;
+    if (d.kind === "image") {
+      page.drawImage(d.img, { x: (W - d.w) / 2, y: y + 3, width: d.w, height: d.h - 6 });
+    } else if (d.kind === "sep") {
+      const dash = "- ".repeat(Math.floor(usable / font.widthOfTextAtSize("- ", base)));
+      page.drawText(dash.trim(), { x: margin, y: y + 2, size: base, font, color: ink });
+    } else if (d.kind === "pair") {
+      const f = d.bold ? bold : font;
+      page.drawText(latin1(d.left), { x: margin, y: y + 2, size: d.size, font: f, color: ink });
+      if (d.right) {
+        const rw = f.widthOfTextAtSize(latin1(d.right), d.size);
+        page.drawText(latin1(d.right), { x: W - margin - rw, y: y + 2, size: d.size, font: f, color: ink });
+      }
+    } else if (d.kind === "text") {
+      const f = d.bold ? bold : font;
+      const tw = f.widthOfTextAtSize(d.text, d.size);
+      const x = d.align === "center" ? (W - tw) / 2 : d.align === "right" ? W - margin - tw : margin;
+      page.drawText(d.text, { x, y: y + 2, size: d.size, font: f, color: ink });
+    }
+  }
+  return doc.save();
+}
+
+function shopHeader(s: Settings, base: number): ReceiptLine[] {
+  const lines: ReceiptLine[] = [];
+  if (s.shopLogo) lines.push({ kind: "image", dataUrl: s.shopLogo });
+  lines.push({ kind: "text", text: tradeUpper(s), size: base + 4, bold: true, align: "center" });
+  for (const lineText of shopSubLines(s))
+    lines.push({ kind: "text", text: lineText, size: base - 1, align: "center" });
+  lines.push({ kind: "sep" });
+  return lines;
+}
+
+/** Crédito discreto no fim do cupom, abaixo da assinatura. */
+function creditLines(base: number): ReceiptLine[] {
+  return [
+    { kind: "space", h: 10 },
+    { kind: "text", text: "Serralheria Machado", size: base - 2, align: "center" },
+  ];
+}
+
+async function buildOsReceipt(id: string, widthMm: number) {
+  const os = await prisma.workOrder.findUnique({
+    where: { id },
+    include: { customer: true, technician: true, items: true, payments: true },
+  });
+  if (!os) throw new Error("OS não encontrada");
+  const s = await loadSettings();
+  const base = widthMm >= 80 ? 9 : 8;
+  const paid = os.payments.filter((p) => p.status === "PAGO").reduce((a, p) => a + p.amount, 0);
+  const lines: ReceiptLine[] = [
+    ...shopHeader(s, base),
+    { kind: "text", text: "ORDEM DE SERVICO", size: base + 2, bold: true, align: "center" },
+    { kind: "text", text: os.number, size: base + 5, bold: true, align: "center" },
+    { kind: "text", text: `Aberta em ${dateTime(os.createdAt)}`, size: base - 1, align: "center" },
+    { kind: "sep" },
+    { kind: "pair", left: "Cliente:", right: "", bold: true },
+    { kind: "text", text: os.customer.name, bold: true },
+  ];
+  if (os.customer.phone) lines.push({ kind: "text", text: `Tel: ${phone(os.customer.phone)}` });
+  if (os.customer.document)
+    lines.push({ kind: "text", text: `Doc: ${documentBr(os.customer.document)}` });
+  lines.push(
+    { kind: "sep" },
+    { kind: "text", text: "SERVICO", bold: true },
+    { kind: "text", text: `${SERVICE_TYPES[os.serviceType as keyof typeof SERVICE_TYPES] || os.serviceType}${os.measurements ? " · " + os.measurements : ""}`, bold: true }
+  );
+  if (os.material) lines.push({ kind: "text", text: `Material: ${os.material}` });
+  if (os.installAddress) lines.push({ kind: "text", text: `Local: ${os.installAddress}` });
+  if (os.accessoriesIn) lines.push({ kind: "text", text: `Combinados: ${os.accessoriesIn}` });
+  lines.push({ kind: "sep" }, { kind: "text", text: "DESCRICAO DO SERVICO", bold: true }, { kind: "text", text: os.reportedIssue });
+  if (os.diagnosis) lines.push({ kind: "text", text: "MEDICAO / PRODUCAO", bold: true }, { kind: "text", text: os.diagnosis });
+  if (os.solution) lines.push({ kind: "text", text: "EXECUTADO / INSTALACAO", bold: true }, { kind: "text", text: os.solution });
+  if (os.items.length) {
+    lines.push({ kind: "sep" }, { kind: "text", text: "ITENS", bold: true });
+    for (const item of os.items) {
+      lines.push({
+        kind: "pair",
+        left: `${item.qty}x ${item.description}`,
+        right: money(item.qty * item.unitPrice),
+      });
+    }
+  }
+  lines.push({ kind: "sep" });
+  if (os.laborTotal) lines.push({ kind: "pair", left: "Mao de obra", right: money(os.laborTotal) });
+  if (os.partsTotal) lines.push({ kind: "pair", left: "Material", right: money(os.partsTotal) });
+  if (os.discount) lines.push({ kind: "pair", left: "Desconto", right: `- ${money(os.discount)}` });
+  lines.push({ kind: "pair", left: "TOTAL", right: money(os.total), size: base + 3, bold: true });
+  lines.push({ kind: "pair", left: "Pago", right: money(paid) });
+  lines.push({ kind: "pair", left: "Saldo", right: money(os.total - paid), bold: true });
+  lines.push({ kind: "pair", left: `Entrada (${os.downPaymentPercent}%)`, right: money((os.total * os.downPaymentPercent) / 100) });
+  lines.push({ kind: "sep" });
+  const st = OS_STATUS[os.status as OsStatus]?.label || os.status;
+  lines.push({ kind: "text", text: `Status: ${st}` });
+  if (os.technician?.name) lines.push({ kind: "text", text: `Responsavel: ${os.technician.name}` });
+  if (os.estimatedReadyAt)
+    lines.push({ kind: "text", text: `Previsao: ${dateTime(os.estimatedReadyAt)}`, bold: true });
+  lines.push({ kind: "text", text: `Garantia: ${os.warrantyDays} dias` });
+  if (clean(s.pixKey)) lines.push({ kind: "text", text: `PIX: ${s.pixKey}`, bold: true });
+  if (s.osTerms) lines.push({ kind: "sep" }, { kind: "text", text: s.osTerms, size: base - 2, bold: true });
+  lines.push(
+    { kind: "space", h: 26 },
+    { kind: "text", text: "___________________________", align: "center" },
+    { kind: "text", text: "Assinatura do cliente", size: base - 1, align: "center" },
+    { kind: "space", h: 14 },
+    { kind: "text", text: "Guarde este comprovante.", size: base - 1, align: "center" },
+    ...creditLines(base)
+  );
+  return renderReceipt(widthMm, lines);
+}
+
+async function buildQuoteReceipt(id: string, widthMm: number) {
+  const q = await prisma.quote.findUnique({
+    where: { id },
+    include: { customer: true, items: true },
+  });
+  if (!q) throw new Error("Orcamento nao encontrado");
+  const s = await loadSettings();
+  const base = widthMm >= 80 ? 9 : 8;
+  const lines: ReceiptLine[] = [
+    ...shopHeader(s, base),
+    { kind: "text", text: "ORCAMENTO", size: base + 2, bold: true, align: "center" },
+    { kind: "text", text: q.number, size: base + 5, bold: true, align: "center" },
+    { kind: "text", text: `Valido ate ${dateOnly(q.validUntil)}`, size: base - 1, align: "center" },
+    { kind: "sep" },
+    { kind: "text", text: q.customer.name, bold: true },
+  ];
+  if (q.customer.phone) lines.push({ kind: "text", text: `Tel: ${phone(q.customer.phone)}` });
+  lines.push({ kind: "text", text: `Servico: ${SERVICE_TYPES[q.serviceType as keyof typeof SERVICE_TYPES] || q.serviceType}` });
+  if (q.measurements) lines.push({ kind: "text", text: `Medidas: ${q.measurements}` });
+  if (q.material) lines.push({ kind: "text", text: `Material: ${q.material}` });
+  if (q.installAddress) lines.push({ kind: "text", text: `Local: ${q.installAddress}` });
+  lines.push({ kind: "sep" }, { kind: "text", text: "ITENS", bold: true });
+  for (const item of q.items) {
+    lines.push({ kind: "pair", left: item.description, right: `${item.qty} ${item.unit || "un"}` });
+  }
+  lines.push({ kind: "sep" });
+  lines.push({ kind: "pair", left: "Material", right: money(q.materialCost) });
+  lines.push({ kind: "pair", left: "Mao de obra", right: money(q.laborCost) });
+  if (q.discount) lines.push({ kind: "pair", left: "Desconto", right: `- ${money(q.discount)}` });
+  lines.push({ kind: "pair", left: "TOTAL", right: money(q.total), size: base + 3, bold: true });
+  lines.push({ kind: "pair", left: `Entrada (${q.downPaymentPercent}%)`, right: money((q.total * q.downPaymentPercent) / 100), bold: true });
+  lines.push({ kind: "pair", left: "Restante", right: money(q.total - (q.total * q.downPaymentPercent) / 100) });
+  if (q.notes) lines.push({ kind: "sep" }, { kind: "text", text: q.notes, size: base - 1, bold: true });
+  if (clean(s.pixKey)) lines.push({ kind: "text", text: `PIX: ${s.pixKey}`, bold: true });
+  lines.push(
+    { kind: "space", h: 26 },
+    { kind: "text", text: "___________________________", align: "center" },
+    { kind: "text", text: "De acordo do cliente", size: base - 1, align: "center" },
+    ...creditLines(base)
+  );
+  return renderReceipt(widthMm, lines);
+}
+
+async function buildInvoiceReceipt(id: string, widthMm: number) {
+  const inv = await prisma.invoice.findUnique({
+    where: { id },
+    include: { customer: true, items: true, workOrder: true, payments: true },
+  });
+  if (!inv) throw new Error("Nota nao encontrada");
+  const s = await loadSettings();
+  const base = widthMm >= 80 ? 9 : 8;
+  const title =
+    inv.type === "RECIBO" ? "RECIBO" : inv.type === "VENDA" ? "NOTA DE VENDA" : "NOTA DE SERVICO";
+  const paid = inv.payments.filter((p) => p.status === "PAGO").reduce((a, p) => a + p.amount, 0);
+  const lines: ReceiptLine[] = [
+    ...shopHeader(s, base),
+    { kind: "text", text: title, size: base + 2, bold: true, align: "center" },
+    { kind: "text", text: inv.number, size: base + 5, bold: true, align: "center" },
+    {
+      kind: "text",
+      text: dateOnly(inv.issuedAt || inv.createdAt),
+      size: base - 1,
+      align: "center",
+    },
+    { kind: "sep" },
+    { kind: "text", text: inv.customer.name, bold: true },
+  ];
+  if (inv.customer.document)
+    lines.push({ kind: "text", text: `Doc: ${documentBr(inv.customer.document)}` });
+  if (inv.workOrder) lines.push({ kind: "text", text: `Referente a ${inv.workOrder.number}` });
+  lines.push({ kind: "sep" }, { kind: "text", text: "ITENS", bold: true });
+  for (const item of inv.items) {
+    lines.push({
+      kind: "pair",
+      left: `${item.qty}x ${item.description}`,
+      right: money(item.qty * item.unitPrice),
+    });
+  }
+  lines.push({ kind: "sep" });
+  lines.push({ kind: "pair", left: "Subtotal", right: money(inv.subtotal) });
+  if (inv.discount) lines.push({ kind: "pair", left: "Desconto", right: `- ${money(inv.discount)}` });
+  if (inv.tax) lines.push({ kind: "pair", left: "Impostos", right: money(inv.tax) });
+  lines.push({ kind: "pair", left: "TOTAL", right: money(inv.total), size: base + 3, bold: true });
+  lines.push({ kind: "pair", left: "Pago", right: money(paid) });
+  lines.push({ kind: "text", text: `Status: ${inv.status}` });
+  if (inv.notes) lines.push({ kind: "sep" }, { kind: "text", text: inv.notes, size: base - 1, bold: true });
+  if (clean(s.pixKey)) lines.push({ kind: "text", text: `PIX: ${s.pixKey}`, bold: true });
+  lines.push(
+    { kind: "space", h: 26 },
+    { kind: "text", text: "___________________________", align: "center" },
+    { kind: "text", text: "Assinatura / carimbo", size: base - 1, align: "center" },
+    ...creditLines(base)
+  );
+  return renderReceipt(widthMm, lines);
+}
+
+function customerAddress(c: {
+  street: string | null;
+  number: string | null;
+  complement: string | null;
+  neighborhood: string | null;
+  city: string | null;
+  state: string | null;
+  zip: string | null;
+}) {
+  const street = [clean(c.street), clean(c.number)].filter(Boolean).join(", ");
+  const cityState = clean(c.city) ? [clean(c.city), clean(c.state)].filter(Boolean).join("/") : "";
+  return [street, clean(c.complement), clean(c.neighborhood), cityState, clean(c.zip) ? `CEP ${c.zip}` : ""]
+    .filter(Boolean)
+    .join(" · ");
+}
+
+/** Contrato A4 paginado, com cláusulas editáveis salvas no contrato. */
+export async function buildContractPdf(id: string) {
+  const contract = await prisma.contract.findUnique({
+    where: { id },
+    include: { customer: true, quote: true, workOrder: true },
+  });
+  if (!contract) throw new Error("Contrato não encontrado");
+  const s = await loadSettings();
+  const doc = await PDFDocument.create();
+  const font = await doc.embedFont(StandardFonts.Helvetica);
+  const bold = await doc.embedFont(StandardFonts.HelveticaBold);
+  const W = 595.28;
+  const H = 841.89;
+  const margin = 42;
+  const usable = W - margin * 2;
+  let page = doc.addPage([W, H]);
+  let pageNo = 1;
+  let y = await drawA4Header(doc, page, s, "CONTRATO", contract.number, dateOnly(contract.createdAt));
+
+  const newPage = async () => {
+    drawCredit(page, W, font);
+    pageNo += 1;
+    page = doc.addPage([W, H]);
+    y = await drawA4Header(doc, page, s, "CONTRATO", contract.number, `Página ${pageNo}`);
+  };
+  const ensure = async (needed = 28) => {
+    if (y < margin + needed) await newPage();
+  };
+  const wrap = (text: string, size: number, isBold = false) => {
+    const f = isBold ? bold : font;
+    const out: string[] = [];
+    for (const rawParagraph of (text || "").replace(/\r\n?/g, "\n").replace(/[—–]/g, "-").split(/\n+/)) {
+      const paragraph = latin1(rawParagraph);
+      const words = paragraph.trim().split(/\s+/).filter(Boolean);
+      if (!words.length) {
+        out.push("");
+        continue;
+      }
+      let current = "";
+      for (const word of words) {
+        const next = current ? `${current} ${word}` : word;
+        if (f.widthOfTextAtSize(next, size) > usable && current) {
+          out.push(current);
+          current = word;
+        } else current = next;
+      }
+      if (current) out.push(current);
+    }
+    return out;
+  };
+  const write = async (text: string, size = 9.5, isBold = false, color = ink, gap = 4) => {
+    for (const part of wrap(text, size, isBold)) {
+      await ensure(size + gap + 8);
+      if (part) page.drawText(part, { x: margin, y, size, font: isBold ? bold : font, color });
+      y -= size + gap;
+    }
+  };
+  const heading = async (text: string) => {
+    y -= 8;
+    await write(text, 9, true, brass, 5);
+  };
+
+  await write(contract.title, 15, true, ink, 8);
+  await heading("CONTRATANTE");
+  await write(contract.customer.tradeName || contract.customer.name, 11, true, ink, 4);
+  const customerLines = [
+    clean(contract.customer.document) ? `CPF/CNPJ: ${documentBr(contract.customer.document)}` : "",
+    customerAddress(contract.customer),
+    [clean(contract.customer.phone) ? phone(contract.customer.phone) : "", clean(contract.customer.email)].filter(Boolean).join(" · "),
+  ].filter(Boolean);
+  for (const lineText of customerLines) await write(lineText, 8.5, false, muted, 3);
+
+  await heading("CONTRATADA");
+  await write(shopDisplayName(s), 11, true, ink, 4);
+  const companyLines = [companyLine(s), addr(s)].filter(Boolean);
+  if (companyLines.length) {
+    for (const lineText of companyLines) await write(lineText, 8.5, false, muted, 3);
+  } else {
+    await write("Dados da empresa a preencher em Configurações antes da assinatura.", 8.5, false, muted, 3);
+  }
+
+  await heading("SERVIÇO CONTRATADO");
+  await write(contract.serviceDescription || "Serviços de serralheria conforme orçamento/OS vinculado.", 9.5, false, ink, 5);
+  const refs = [
+    contract.quote ? `Orçamento ${contract.quote.number}` : "",
+    contract.workOrder ? `Ordem de serviço ${contract.workOrder.number}` : "",
+  ].filter(Boolean);
+  if (refs.length) await write(`Referência: ${refs.join(" · ")}`, 8.5, false, muted, 3);
+
+  const down = (contract.total * contract.downPaymentPercent) / 100;
+  await heading("VALOR, ENTRADA E PRAZO");
+  await write(`Valor total: ${money(contract.total)}`, 10.5, true, ink, 4);
+  await write(
+    `Entrada (${contract.downPaymentPercent}%): ${money(down)} · Restante: ${money(contract.total - down)}`,
+    9.5,
+    false,
+    ink,
+    4
+  );
+  await write(`Prazo: ${contract.deadline || "conforme combinado entre as partes"}`, 9.5, false, ink, 4);
+  if (clean(s.pixKey)) await write(`Chave Pix: ${s.pixKey}`, 9, true, ink, 4);
+
+  await heading("CLÁUSULAS");
+  const clauses = (contract.clauses?.trim() || "Cláusulas a preencher antes da assinatura.").replace(/\r\n?/g, "\n");
+  for (const block of clauses.split(/\n{2,}/)) {
+    const lines = block.split(/\n/);
+    const first = lines[0]?.trim() || "";
+    if (/^\d+\./.test(first) || first === first.toUpperCase()) {
+      await ensure(76);
+      await write(first, 9.5, true, ink, 4);
+      const rest = lines.slice(1).join(" ").trim();
+      if (rest) await write(rest, 9.5, false, ink, 5);
+    } else {
+      await write(lines.join(" "), 9.5, false, ink, 5);
+    }
+    y -= 4;
+  }
+
+  await ensure(120);
+  y -= 18;
+  const placeDate = [clean(s.city), dateOnly(contract.signedAt || new Date())].filter(Boolean).join(", ");
+  await write(placeDate, 9.5, false, ink, 18);
+  page.drawLine({ start: { x: margin, y }, end: { x: margin + 220, y }, thickness: 0.7, color: ink });
+  page.drawLine({ start: { x: W - margin - 220, y }, end: { x: W - margin, y }, thickness: 0.7, color: ink });
+  y -= 13;
+  page.drawText(latin1(contract.customer.tradeName || contract.customer.name).slice(0, 34), {
+    x: margin,
+    y,
+    size: 8,
+    font,
+    color: muted,
+  });
+  page.drawText(latin1(shopDisplayName(s)).slice(0, 34), {
+    x: W - margin - 220,
+    y,
+    size: 8,
+    font,
+    color: muted,
+  });
+  y -= 11;
+  page.drawText("CONTRATANTE", { x: margin, y, size: 7.5, font: bold, color: muted });
+  page.drawText("CONTRATADA", { x: W - margin - 220, y, size: 7.5, font: bold, color: muted });
+  drawCredit(page, W, font);
+  return doc.save();
+}
+
+/** Recibo de pagamento do funcionário: A4 ou térmico 80/58/54 mm. */
+export async function buildEmployeeReceiptPdf(id: string, format: PrintFormat = "a4") {
+  const receipt = await prisma.employeeReceipt.findUnique({
+    where: { id },
+    include: {
+      employee: true,
+      entries: { include: { workOrder: true }, orderBy: { date: "asc" } },
+    },
+  });
+  if (!receipt) throw new Error("Recibo de funcionário não encontrado");
+  const s = await loadSettings();
+  const method = PAYMENT_METHODS[receipt.method as keyof typeof PAYMENT_METHODS] || receipt.method;
+
+  if (format !== "a4") {
+    const widthMm = Number(format);
+    const base = widthMm >= 80 ? 9 : 8;
+    const lines: ReceiptLine[] = [
+      ...shopHeader(s, base),
+      { kind: "text", text: "RECIBO DE PAGAMENTO", size: base + 2, bold: true, align: "center" },
+      { kind: "text", text: "FUNCIONARIO", size: base + 1, bold: true, align: "center" },
+      { kind: "text", text: receipt.number, size: base + 4, bold: true, align: "center" },
+      { kind: "text", text: dateTime(receipt.createdAt), size: base - 1, align: "center" },
+      { kind: "sep" },
+      { kind: "text", text: receipt.employee.name, bold: true },
+    ];
+    if (receipt.employee.jobTitle) lines.push({ kind: "text", text: receipt.employee.jobTitle });
+    if (receipt.employee.document) lines.push({ kind: "text", text: `Doc: ${documentBr(receipt.employee.document)}` });
+    if (receipt.employee.phone) lines.push({ kind: "text", text: `Tel: ${phone(receipt.employee.phone)}` });
+    lines.push({ kind: "sep" }, { kind: "text", text: "SERVICOS PAGOS", bold: true });
+    for (const entry of receipt.entries) {
+      lines.push({
+        kind: "pair",
+        left: `${dateOnly(entry.date)} - ${entry.description}${entry.workOrder ? ` (${entry.workOrder.number})` : ""}`,
+        right: money(entry.amount),
+      });
+    }
+    lines.push(
+      { kind: "sep" },
+      { kind: "pair", left: "TOTAL PAGO", right: money(receipt.total), size: base + 3, bold: true },
+      { kind: "pair", left: "Forma", right: method }
+    );
+    if (receipt.notes) lines.push({ kind: "text", text: receipt.notes, size: base - 1 });
+    lines.push(
+      { kind: "space", h: 24 },
+      { kind: "text", text: "___________________________", align: "center" },
+      { kind: "text", text: "Assinatura do funcionario", size: base - 1, align: "center" },
+      { kind: "space", h: 18 },
+      { kind: "text", text: "___________________________", align: "center" },
+      { kind: "text", text: shopDisplayName(s), size: base - 1, align: "center" },
+      ...creditLines(base)
+    );
+    return renderReceipt(widthMm, lines);
+  }
+
+  const doc = await PDFDocument.create();
+  const page = doc.addPage([595.28, 841.89]);
+  const font = await doc.embedFont(StandardFonts.Helvetica);
+  const bold = await doc.embedFont(StandardFonts.HelveticaBold);
+  const { width } = page.getSize();
+  let y = await drawA4Header(doc, page, s, "RECIBO FUNCIONARIO", receipt.number, dateOnly(receipt.createdAt));
+
+  page.drawText("FUNCIONARIO", { x: 36, y, size: 8, font: bold, color: brass });
+  y -= 15;
+  page.drawText(latin1(receipt.employee.name), { x: 36, y, size: 12, font: bold, color: ink });
+  y -= 13;
+  const employeeLine = [
+    receipt.employee.jobTitle || "",
+    receipt.employee.document ? `Doc. ${documentBr(receipt.employee.document)}` : "",
+    receipt.employee.phone ? phone(receipt.employee.phone) : "",
+  ].filter(Boolean).join("  ·  ");
+  if (employeeLine) {
+    page.drawText(latin1(employeeLine), { x: 36, y, size: 8, font, color: muted });
+    y -= 12;
+  }
+
+  y -= 12;
+  page.drawRectangle({ x: 36, y: y - 16, width: width - 72, height: 18, color: rgb(0.05, 0.07, 0.13) });
+  page.drawText("Data", { x: 42, y: y - 11, size: 8, font: bold, color: rgb(1, 1, 1) });
+  page.drawText("Servico prestado", { x: 112, y: y - 11, size: 8, font: bold, color: rgb(1, 1, 1) });
+  page.drawText("OS", { x: 430, y: y - 11, size: 8, font: bold, color: rgb(1, 1, 1) });
+  page.drawText("Valor", { x: 500, y: y - 11, size: 8, font: bold, color: rgb(1, 1, 1) });
+  y -= 32;
+  for (const entry of receipt.entries) {
+    page.drawText(dateOnly(entry.date), { x: 42, y, size: 8.5, font, color: muted });
+    page.drawText(latin1(entry.description).slice(0, 52), { x: 112, y, size: 9, font, color: ink });
+    page.drawText(entry.workOrder?.number || "-", { x: 430, y, size: 8.5, font, color: muted });
+    page.drawText(money(entry.amount), { x: 500, y, size: 9, font, color: ink });
+    y -= 16;
+  }
+
+  y -= 14;
+  page.drawText(`TOTAL PAGO  ${money(receipt.total)}`, { x: 360, y, size: 13, font: bold, color: ink });
+  y -= 16;
+  page.drawText(`Forma de pagamento: ${latin1(method)}`, { x: 360, y, size: 9, font, color: muted });
+  if (receipt.notes) {
+    y -= 30;
+    page.drawText("Observacoes", { x: 36, y, size: 8, font: bold, color: brass });
+    y -= 12;
+    page.drawText(latin1(receipt.notes).slice(0, 110), { x: 36, y, size: 8.5, font, color: muted });
+  }
+
+  y -= 58;
+  page.drawLine({ start: { x: 50, y }, end: { x: 250, y }, thickness: 0.7, color: ink });
+  page.drawLine({ start: { x: 345, y }, end: { x: 545, y }, thickness: 0.7, color: ink });
+  y -= 12;
+  page.drawText(latin1(receipt.employee.name).slice(0, 32), { x: 50, y, size: 8, font, color: muted });
+  page.drawText(latin1(shopDisplayName(s)).slice(0, 32), { x: 345, y, size: 8, font, color: muted });
+  drawCredit(page, width, font);
+  return doc.save();
+}

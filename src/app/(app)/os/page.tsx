@@ -1,0 +1,149 @@
+import { Button, Card, Empty, PageHeader, TableWrap, Td, Th } from "@/components/ui";
+import { PayBadge, PriorityBadge, StatusBadge } from "@/components/status-badge";
+import { OsBoard } from "@/components/os-board";
+import { prisma } from "@/lib/prisma";
+import { dateTime, money } from "@/lib/format";
+import { OS_STATUS, SERVICE_TYPES, type OsStatus } from "@/lib/constants";
+import Link from "next/link";
+
+export default async function OsPage({
+  searchParams,
+}: {
+  searchParams: Promise<{ q?: string; status?: string; view?: string }>;
+}) {
+  const sp = await searchParams;
+  const q = sp.q?.trim();
+  const status = sp.status;
+  const view = sp.view || "lista";
+
+  const where = {
+    AND: [
+      status ? { status } : {},
+      q
+        ? {
+            OR: [
+              { number: { contains: q } },
+              { reportedIssue: { contains: q } },
+              { customer: { name: { contains: q } } },
+              { customer: { phone: { contains: q } } },
+              { customer: { document: { contains: q } } },
+              { measurements: { contains: q } },
+              { material: { contains: q } },
+              { installAddress: { contains: q } },
+            ],
+          }
+        : {},
+    ],
+  };
+
+  const orders = await prisma.workOrder.findMany({
+    where,
+    orderBy: { createdAt: "desc" },
+    include: { customer: true, technician: true },
+  });
+
+  return (
+    <div>
+      <PageHeader
+        kicker="Operação"
+        title="Ordens de serviço"
+        subtitle="Da visita/medição à instalação. Filtros, kanban e busca por cliente, medidas ou local."
+        actions={<Button href="/os/nova">Abrir OS</Button>}
+      />
+
+      <div className="mb-4 flex flex-wrap items-center gap-2">
+        <Link
+          href="/os"
+          className={`rounded-full px-3 py-1 text-xs font-semibold ${!status ? "bg-brass text-white" : "bg-paper-2 text-ink"}`}
+        >
+          Todas ({orders.length})
+        </Link>
+        {(Object.keys(OS_STATUS) as OsStatus[]).map((s) => (
+          <Link
+            key={s}
+            href={`/os?status=${s}${view === "kanban" ? "&view=kanban" : ""}`}
+            className={`rounded-full px-3 py-1 text-xs font-semibold ${status === s ? "bg-brass text-white" : "bg-paper-2 text-ink"}`}
+          >
+            {OS_STATUS[s].label}
+          </Link>
+        ))}
+        <span className="ml-auto flex gap-2">
+          <Button href="/os?view=lista" variant={view === "lista" ? "primary" : "outline"} size="sm">
+            Lista
+          </Button>
+          <Button href="/os?view=kanban" variant={view === "kanban" ? "primary" : "outline"} size="sm">
+            Kanban
+          </Button>
+        </span>
+      </div>
+
+      {view === "kanban" ? (
+        <OsBoard
+          items={orders.map((os) => ({
+            id: os.id,
+            number: os.number,
+            status: os.status,
+            priority: os.priority,
+            customer: os.customer.name,
+            device: `${SERVICE_TYPES[os.serviceType as keyof typeof SERVICE_TYPES] || os.serviceType}${os.measurements ? " · " + os.measurements : ""}`,
+            totalLabel: money(os.total),
+          }))}
+        />
+      ) : (
+        <Card pad={false}>
+          {orders.length === 0 ? (
+            <Empty
+              title="Nenhuma OS encontrada"
+              text="Abra a primeira ordem de serviço ou ajuste os filtros."
+              action={<Button href="/os/nova">Abrir OS</Button>}
+            />
+          ) : (
+            <TableWrap>
+              <thead>
+                <tr>
+                  <Th>OS</Th>
+                  <Th>Cliente / serviço</Th>
+                  <Th>Responsável</Th>
+                  <Th>Status</Th>
+                  <Th>Pagamento</Th>
+                  <Th>Total</Th>
+                  <Th>Aberta</Th>
+                </tr>
+              </thead>
+              <tbody>
+                {orders.map((os) => (
+                  <tr key={os.id} className="hover:bg-paper/50">
+                    <Td>
+                      <Link href={`/os/${os.id}`} className="font-semibold text-ink hover:underline">
+                        {os.number}
+                      </Link>
+                      <div className="mt-1">
+                        <PriorityBadge priority={os.priority} />
+                      </div>
+                    </Td>
+                    <Td>
+                      <p>{os.customer.name}</p>
+                      <p className="text-xs text-muted">
+                        {SERVICE_TYPES[os.serviceType as keyof typeof SERVICE_TYPES] || os.serviceType}
+                        {os.measurements ? ` · ${os.measurements}` : ""}
+                      </p>
+                    </Td>
+                    <Td>{os.technician?.name || "—"}</Td>
+                    <Td>
+                      <StatusBadge status={os.status} />
+                    </Td>
+                    <Td>
+                      <PayBadge status={os.paymentStatus} />
+                    </Td>
+                    <Td className="font-medium">{money(os.total)}</Td>
+                    <Td className="text-muted">{dateTime(os.createdAt)}</Td>
+                  </tr>
+                ))}
+              </tbody>
+            </TableWrap>
+          )}
+        </Card>
+      )}
+    </div>
+  );
+}
